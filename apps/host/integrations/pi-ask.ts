@@ -136,7 +136,7 @@ function readBody(request: IncomingMessage): Promise<string | null> {
   });
 }
 
-let cachedWindowsUserSid: string | null | undefined;
+let cachedWindowsUserSid: string | undefined;
 
 function windowsSystem32(): string {
   return join(process.env["SystemRoot"] || process.env["windir"] || "C:\\Windows", "System32");
@@ -144,15 +144,16 @@ function windowsSystem32(): string {
 
 function windowsCurrentUserSid(): string | null {
   if (cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
-  if (process.platform !== "win32") return cachedWindowsUserSid = null;
+  if (process.platform !== "win32") return null;
   const result = spawnSync(join(windowsSystem32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     windowsHide: true,
     timeout: 5_000,
     encoding: "utf8",
   });
-  if (result.status !== 0 || typeof result.stdout !== "string") return cachedWindowsUserSid = null;
+  if (result.status !== 0 || typeof result.stdout !== "string") return null;
   const match = /"(S-1-[0-9-]+)"\s*$/m.exec(result.stdout);
-  return cachedWindowsUserSid = match ? match[1]! : null;
+  if (!match) return null;
+  return cachedWindowsUserSid = match[1]!;
 }
 
 /** Strips inherited ACEs and grants FullControl only to the current user, SYSTEM, and Administrators. */
@@ -179,7 +180,6 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
   let context: PiSessionContext | undefined;
   let repaint: (() => void) | undefined;
   let server: Server | null = null;
-  let expectedAuth: Buffer | null = null;
   let publishedEndpoint: string | null = null;
 
   events.on(PI_ASK_EVENTS.started, (data) => {
@@ -310,12 +310,12 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
     }
   };
 
-  const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+  const handle = async (request: IncomingMessage, response: ServerResponse, requiredAuth: Buffer | null): Promise<void> => {
     try {
-      if (expectedAuth !== null) {
+      if (requiredAuth !== null) {
         const rawAuth = request.headers.authorization;
         const actualAuth = typeof rawAuth === "string" ? Buffer.from(rawAuth, "utf8") : null;
-        if (actualAuth === null || actualAuth.length !== expectedAuth.length || !timingSafeEqual(actualAuth, expectedAuth)) {
+        if (actualAuth === null || actualAuth.length !== requiredAuth.length || !timingSafeEqual(actualAuth, requiredAuth)) {
           send(response, 401, { ok: false, error: "unauthorized" });
           return;
         }
@@ -403,8 +403,8 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         if (!lockWindowsPrivateAcl(directory, "directory")) return;
         if (!removeWindowsEndpoint(null)) return;
         const token = randomBytes(32).toString("hex");
-        expectedAuth = Buffer.from(`Bearer ${token}`, "utf8");
-        const listening = createServer((request, response) => { void handle(request, response); });
+        const auth = Buffer.from(`Bearer ${token}`, "utf8");
+        const listening = createServer((request, response) => { void handle(request, response, auth); });
         await new Promise<void>((done, fail) => {
           listening.once("error", fail);
           listening.listen(0, "127.0.0.1", () => { listening.off("error", fail); done(); });
@@ -412,7 +412,6 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         const address = listening.address();
         if (typeof address !== "object" || address === null || typeof address.port !== "number") {
           await new Promise<void>((done) => listening.close(() => done()));
-          expectedAuth = null;
           return;
         }
         const record = `${JSON.stringify({ version: PI_ASK_BRIDGE_VERSION, pid, port: address.port, token } satisfies PiBridgeWindowsEndpoint)}\n`;
@@ -424,7 +423,6 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         } catch (error) {
           try { unlinkSync(temporary); } catch {}
           await new Promise<void>((done) => listening.close(() => done()));
-          expectedAuth = null;
           throw error;
         }
         publishedEndpoint = record;
@@ -435,18 +433,16 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
       chmodSync(directory, 0o700);
       // only this pid's socket: a crashed earlier process with the same pid left it, nobody listens
       removeSocket();
-      const listening = createServer((request, response) => { void handle(request, response); });
+      const listening = createServer((request, response) => { void handle(request, response, null); });
       await new Promise<void>((done, fail) => {
         listening.once("error", fail);
         listening.listen(socketPath, () => { listening.off("error", fail); done(); });
       });
       chmodSync(socketPath, 0o600);
-      expectedAuth = null;
       publishedEndpoint = null;
       listening.unref();
       server = listening;
     } catch {
-      expectedAuth = null;
       publishedEndpoint = null;
       server = null;
     }
@@ -456,7 +452,6 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
     const closing = server;
     const record = publishedEndpoint;
     server = null;
-    expectedAuth = null;
     publishedEndpoint = null;
     context = undefined;
     repaint = undefined;

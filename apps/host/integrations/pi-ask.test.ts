@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PI_ASK_EVENTS, type PiAskBridgeState, type PiBridgeCommands, type PiBridgeModelReply, type PiBridgeModelState, type PiBridgeWindowsEndpoint } from "../../../packages/protocol/pi-ask-bridge.ts";
@@ -242,6 +243,77 @@ describe("pi-ask bridge extension", () => {
     writeFileSync(windows, replacement);
     await kept.stop();
     expect(readFileSync(windows, "utf8")).toBe(replacement);
+  });
+
+  it("bypasses HTTP_PROXY for Windows loopback bridge requests and keeps auth enforced while draining on stop()", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pab-proxy-"));
+    roots.push(root);
+    const windows = join(root, "herdr-web-ui-ask", "4242.sock");
+    const bridge = createPiAskBridge({ events: bus(), socketPath: windows, pid: 4242, platform: "win32" });
+    bridges.push(bridge);
+    await bridge.start(ui());
+
+    const proxied: string[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        proxied.push(`${request.url} auth=${request.headers.get("authorization") ?? ""}`);
+        return new Response("from-proxy", { status: 200 });
+      },
+    });
+    try {
+      const piModule = join(import.meta.dir, "..", "agents", "pi", "pi.ts");
+      const child = Bun.spawn([process.execPath, "-e", `
+        import { fetchPiBridge } from ${JSON.stringify(piModule)};
+        const res = await fetchPiBridge(${JSON.stringify(windows)}, "/v1/state", {}, "win32");
+        console.log(JSON.stringify({ status: res.status, body: await res.json() }));
+      `], {
+        env: {
+          ...process.env,
+          HTTP_PROXY: proxy.url.origin,
+          http_proxy: proxy.url.origin,
+          HTTPS_PROXY: proxy.url.origin,
+          https_proxy: proxy.url.origin,
+          ALL_PROXY: proxy.url.origin,
+          all_proxy: proxy.url.origin,
+          NO_PROXY: "",
+          no_proxy: "",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(code, stderr).toBe(0);
+      expect(JSON.parse(stdout.trim())).toEqual({
+        status: 200,
+        body: { version: 1, pid: 4242, sessionFile: "/sessions/one.jsonl", flows: [], openCalls: [] },
+      });
+      expect(proxied).toEqual([]);
+    } finally {
+      await proxy.stop(true);
+    }
+
+    // M1: an open connection finishing an unauthenticated request while stop() is draining still gets 401
+    const record = JSON.parse(readFileSync(windows, "utf8")) as PiBridgeWindowsEndpoint;
+    const rawResponse = await new Promise<string>((done, fail) => {
+      const chunks: Buffer[] = [];
+      const socket = tcpConnect({ host: "127.0.0.1", port: record.port });
+      socket.once("error", fail);
+      socket.once("connect", () => {
+        socket.write("GET /v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\n", () => {
+          const stopping = bridge.stop();
+          socket.write("Connection: close\r\n\r\n");
+          socket.on("data", (chunk) => chunks.push(chunk));
+          socket.once("end", () => { void stopping.then(() => done(Buffer.concat(chunks).toString("utf8")), fail); });
+        });
+      });
+    });
+    expect(rawResponse).toMatch(/^HTTP\/1\.1 401 /);
   });
 
   it("lists the commands pi's extensions registered, from pi's own list, and none when pi cannot say (#1448)", async () => {

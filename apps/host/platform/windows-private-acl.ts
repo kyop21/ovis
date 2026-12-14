@@ -58,7 +58,10 @@ const openAdvapi = () => dlopen(join(system32(), "advapi32.dll"), {
 let api: { kernel: ReturnType<typeof openKernel>; advapi: ReturnType<typeof openAdvapi> } | undefined;
 const winApi = () => api ??= { kernel: openKernel(), advapi: openAdvapi() };
 
-let cachedUserSid: string | null | undefined;
+let cachedUserSid: string | undefined;
+
+/** Holds a Buffer reference live past an FFI call that reads its raw pointer. */
+const keepAlive = (_buffer: Uint8Array): void => {};
 
 function sidToString(psid: number): string | null {
   if (psid === 0) return null;
@@ -75,20 +78,23 @@ function sidToString(psid: number): string | null {
 
 function currentWindowsUserSid(): string | null {
   if (cachedUserSid !== undefined) return cachedUserSid;
-  if (process.platform !== "win32") return cachedUserSid = null;
+  if (process.platform !== "win32") return null;
   const { kernel, advapi } = winApi();
   const tokenBuf = new BigInt64Array(1);
   if (advapi.OpenProcessToken(kernel.GetCurrentProcess(), TOKEN_QUERY, ptr(tokenBuf)) === 0) {
-    return cachedUserSid = null;
+    return null;
   }
   const token = tokenBuf[0]!;
   try {
     const retLen = new Uint32Array(1);
     const info = Buffer.alloc(256);
     if (advapi.GetTokenInformation(token, TOKEN_USER, ptr(info), info.byteLength, ptr(retLen)) === 0) {
-      return cachedUserSid = null;
+      return null;
     }
-    return cachedUserSid = sidToString(Number(info.readBigUInt64LE(0)));
+    const sid = sidToString(Number(info.readBigUInt64LE(0)));
+    keepAlive(info);
+    if (sid !== null) cachedUserSid = sid;
+    return sid;
   } finally {
     kernel.CloseHandle(token);
   }
@@ -152,8 +158,9 @@ export function readWindowsOwnerOnlyFile(filePath: string, maxBytes: number): Bu
   const allowed = allowedWindowsSids();
   if (allowed === null) return null;
   const { kernel } = winApi();
+  const dirPathUtf16 = Buffer.from(`${dirname(filePath)}\0`, "utf16le");
   const dirHandle = kernel.CreateFileW(
-    ptr(Buffer.from(`${dirname(filePath)}\0`, "utf16le")),
+    ptr(dirPathUtf16),
     FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
     FILE_SHARE_ALL,
     null,
@@ -161,6 +168,7 @@ export function readWindowsOwnerOnlyFile(filePath: string, maxBytes: number): Bu
     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     null,
   );
+  keepAlive(dirPathUtf16);
   if (dirHandle === INVALID_HANDLE_VALUE || dirHandle === 0n) return null;
   let fileHandle = 0n;
   try {
@@ -198,7 +206,10 @@ export function readWindowsOwnerOnlyFile(filePath: string, maxBytes: number): Bu
       overlapped.fill(0);
       overlapped.writeUInt32LE(offset % 2 ** 32, 16);
       overlapped.writeUInt32LE(Math.floor(offset / 2 ** 32), 20);
-      if (kernel.ReadFile(fileHandle, ptr(buffer.subarray(offset)), buffer.length - offset, ptr(got), ptr(overlapped)) === 0) {
+      const view = buffer.subarray(offset);
+      const ok = kernel.ReadFile(fileHandle, ptr(view), view.length, ptr(got), ptr(overlapped));
+      keepAlive(view);
+      if (ok === 0) {
         return null;
       }
       const bytesRead = got.readUInt32LE(0);

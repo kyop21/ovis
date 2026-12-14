@@ -1,5 +1,6 @@
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, type Stats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +11,7 @@ import { registerCatalogSource } from "../common/catalog-sources.ts";
 import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
 import { recentProcessTable, runsAgent } from "../common/agent-processes.ts";
 import { processEnviron } from "../../platform/process-env.ts";
-import { descendantProcesses, freshWindowsProcessTableEntry, tryWindowsProcessTable, windowsArgv, type ProcessRow } from "../../platform/windows-processes.ts";
+import { descendantProcesses, freshWindowsProcessTableEntry, tryWindowsProcessTable, windowsArgv, windowsTableWatermark, type ProcessRow } from "../../platform/windows-processes.ts";
 import { readWindowsOwnerOnlyFile } from "../../platform/windows-private-acl.ts";
 import { otherHostsShare } from "../../platform/windows-share.ts";
 import { piAgentDir } from "./pi-models.ts";
@@ -202,6 +203,96 @@ function ownedSocket(directory: Stats, file: Stats): boolean {
   return uid !== undefined && directory.isDirectory() && directory.uid === uid && (directory.mode & 0o077) === 0 && file.isSocket() && file.uid === uid;
 }
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/**
+ * Direct loopback HTTP request via `node:http` (`agent: false`), which does not use Bun fetch's
+ * `HTTP_PROXY` / `ALL_PROXY` environment variables (including on Bun 1.4.2), preventing bearer
+ * token leakage to a system proxy while streaming the response body and preserving AbortSignal reasons.
+ */
+function fetchWindowsLoopback(port: number, path: string, token: string, init: RequestInit): Promise<Response> {
+  const signal = init.signal ?? undefined;
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  const headers: Record<string, string> = {};
+  new Headers(init.headers).forEach((value, key) => { headers[key] = value; });
+  headers["authorization"] = `Bearer ${token}`;
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const req = httpRequest({
+      hostname: "127.0.0.1",
+      port,
+      path,
+      method: init.method ?? "GET",
+      headers,
+      agent: false,
+      ...(signal ? { signal } : {}),
+    }, (res) => {
+      if (settled) { res.destroy(); return; }
+      settled = true;
+      const status = res.statusCode ?? 502;
+      const responseHeaders = new Headers();
+      for (const [name, value] of Object.entries(res.headers)) {
+        if (Array.isArray(value)) {
+          for (const item of value) responseHeaders.append(name, item);
+        } else if (typeof value === "string") {
+          responseHeaders.set(name, value);
+        }
+      }
+      if (NULL_BODY_STATUSES.has(status)) {
+        res.destroy();
+        resolveResponse(new Response(null, { status, headers: responseHeaders }));
+        return;
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let done = false;
+          const finish = () => {
+            done = true;
+            signal?.removeEventListener("abort", onAbort);
+          };
+          const fail = (error: unknown) => {
+            if (done) return;
+            finish();
+            controller.error(signal?.aborted ? (signal.reason ?? error) : error);
+          };
+          const onAbort = () => {
+            res.destroy();
+            fail(signal?.reason ?? new Error("Aborted"));
+          };
+          if (signal) {
+            if (signal.aborted) { onAbort(); return; }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          res.on("data", (chunk: Buffer) => {
+            if (!done) controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          });
+          res.on("end", () => {
+            if (done) return;
+            finish();
+            controller.close();
+          });
+          res.on("aborted", () => fail(new Error("Response aborted")));
+          res.on("error", (error) => fail(error));
+        },
+        cancel() {
+          res.destroy();
+        },
+      });
+      resolveResponse(new Response(stream, { status, headers: responseHeaders }));
+    });
+    req.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      rejectResponse(signal?.aborted ? (signal.reason ?? error) : error);
+    });
+    const body = init.body;
+    if (typeof body === "string") req.end(body);
+    else if (body instanceof Uint8Array) req.end(body);
+    else if (body instanceof ArrayBuffer) req.end(new Uint8Array(body));
+    else req.end();
+  });
+}
+
 /** Sends an HTTP request to the pi extension bridge over a unix socket (POSIX) or authenticated loopback TCP (Windows). */
 export async function fetchPiBridge(
   socket: string,
@@ -212,9 +303,7 @@ export async function fetchPiBridge(
   if (platform !== "win32") return fetch(`http://localhost${path}`, { ...init, unix: socket });
   const endpoint = await readWindowsBridgeEndpointAsync(socket, process.platform === "win32");
   if (endpoint === null) throw new Error("Untrusted or invalid pi bridge endpoint");
-  const headers = new Headers(init.headers);
-  headers.set("authorization", `Bearer ${endpoint.token}`);
-  return fetch(`http://127.0.0.1:${endpoint.port}${path}`, { ...init, headers });
+  return fetchWindowsLoopback(endpoint.port, path, endpoint.token, init);
 }
 
 const STATE_READ_MS = 1_000;
@@ -331,6 +420,7 @@ async function panePidsAndPis(
   options: Omit<PiTranscriptOptions, "agent">,
   fresh: boolean,
   syntheticList: boolean,
+  freshAfter = -1,
 ): Promise<{ pids: number[] | null; pis: VerifiedPiProcess[] | null }> {
   if (!info) return { pids: null, pis: null };
   const argvOf = options.argvOf ?? processArgv;
@@ -350,7 +440,7 @@ async function panePidsAndPis(
   const readTable = options.processTable
     ? () => options.processTable!(fresh)
     : fresh
-      ? () => freshWindowsProcessTableEntry(() => tryWindowsProcessTable()).rows
+      ? () => freshWindowsProcessTableEntry(() => tryWindowsProcessTable(), freshAfter).rows
       : recentProcessTable;
   const windowsPis = await windowsPanePiProcesses(info, readTable);
   if (windowsPis === null) return { pids: null, pis: null };
@@ -362,8 +452,9 @@ async function panePidsAndPis(
 
 /** The pane's foreground PIDs plus any Windows descendant pi PIDs below a shell/wrapper, or null when unreadable. */
 export async function piPaneForegroundPids(paneId: string, fresh = false): Promise<number[] | null> {
+  const freshAfter = fresh ? windowsTableWatermark() : -1;
   const info = await paneProcessInfo(paneId).catch(() => null);
-  return (await panePidsAndPis(info, {}, fresh, false)).pids;
+  return (await panePidsAndPis(info, {}, fresh, false, freshAfter)).pids;
 }
 
 async function initialProcessInfo(
@@ -393,10 +484,11 @@ export async function piForegroundBridge(
   const socket = await extensionSocket(pi, (options.environOf ?? processEnviron)(pi.pid), options.home ?? userHome(), options.platform ?? process.platform);
   if (socket === null) return null;
   const still = async (): Promise<boolean> => {
+    const freshAfter = windowsTableWatermark();
     const afterInfo = options.processesAfter
       ? (() => options.processesAfter!().then((list) => list === null ? null : { shell_pid: options.shellPid ?? null, foreground_processes: list }))()
       : paneProcessInfo(paneId).catch(() => null);
-    const now = await panePidsAndPis(await afterInfo, options, true, options.processesAfter !== undefined);
+    const now = await panePidsAndPis(await afterInfo, options, true, options.processesAfter !== undefined, freshAfter);
     return now.pis !== null && now.pis.length === 1 && now.pis[0]!.pid === pi.pid;
   };
   return { pid: pi.pid, socket, still };
@@ -529,10 +621,11 @@ export async function piTranscriptPath(
     reported = await extensionSessionFile(pi, environOf(pi.pid), home, platform);
     // the answer is that pi's: one that left the front while it was asked is not the pane's any more
     if (reported !== null) {
+      const freshAfter = windowsTableWatermark();
       const afterInfo = options.processesAfter
         ? await options.processesAfter().then((list) => list === null ? null : { shell_pid: options.shellPid ?? null, foreground_processes: list })
         : await paneProcessInfo(paneId).catch(() => null);
-      const after = await panePidsAndPis(afterInfo, options, true, options.processesAfter !== undefined);
+      const after = await panePidsAndPis(afterInfo, options, true, options.processesAfter !== undefined, freshAfter);
       if (after.pis?.length !== 1 || after.pis[0]!.pid !== pi.pid) reported = null;
       else if (options.confirmExtensionSession && await extensionSessionFile(pi, environOf(pi.pid), home, platform) !== reported) reported = null;
     }
