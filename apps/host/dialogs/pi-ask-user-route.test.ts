@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -50,28 +50,39 @@ async function withBridgedPane(run: (pane: {
   const session = join(store, "2026-10-28T06-40-21-815Z_268a1f60-5ac8-45fa-8ecc-5a6b3a0ecdd7.jsonl");
   if (options.written !== false) writeFileSync(session, fixture.transcript.slice(0, 4).map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   const bridge: Bridge = { state: { ...structuredClone(fixture.state), pid: PID, sessionFile: session } as PiAskBridgeState, reply: fixture.accepted.reply as PiAskSubmitReply, submits: [] };
+  const serveBridge = (socketPath: string, pid: number, fetchHandler: (request: Request) => Response | Promise<Response>) => {
+    if (posix) return Bun.serve({ unix: socketPath, fetch: fetchHandler });
+    const token = randomBytes(32).toString("hex");
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) => request.headers.get("authorization") === `Bearer ${token}`
+        ? fetchHandler(request)
+        : new Response(null, { status: 401 }),
+    });
+    writeFileSync(socketPath, `${JSON.stringify({ version: 1, pid, port: server.port, token })}\n`);
+    return server;
+  };
   const served = options.bridge === false ? null : (() => {
     mkdirSync(join(root, "herdr-web-ui-ask"), { mode: 0o700 });
-    return Bun.serve({
-      unix: join(root, "herdr-web-ui-ask", `${PID}.sock`),
-      fetch: async (request) => {
-        const url = new URL(request.url);
-        if (url.pathname === "/v1/state") {
-          pane.onState?.();
-          if (bridge.broken) return new Response("broken", { status: 500 });
-          return Response.json(bridge.state);
-        }
-        bridge.submits.push(await request.json() as PiAskSubmitRequest);
-        return Response.json(bridge.reply);
-      },
+    return serveBridge(join(root, "herdr-web-ui-ask", `${PID}.sock`), PID, async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/state") {
+        pane.onState?.();
+        if (bridge.broken) return new Response("broken", { status: 500 });
+        return Response.json(bridge.state);
+      }
+      bridge.submits.push(await request.json() as PiAskSubmitRequest);
+      return Response.json(bridge.reply);
     });
   })();
 
   const others = new Map((options.others ?? []).map((pid) => [pid, { version: 1, pid, sessionFile: session, flows: [], openCalls: [] } as PiAskBridgeState]));
-  const otherServers = [...others.keys()].map((pid) => Bun.serve({
-    unix: join(root, "herdr-web-ui-ask", `${pid}.sock`),
-    fetch: () => Response.json(others.get(pid)),
-  }));
+  const otherServers = [...others.keys()].map((pid) => serveBridge(
+    join(root, "herdr-web-ui-ask", `${pid}.sock`),
+    pid,
+    () => Response.json(others.get(pid)),
+  ));
   const pane = {
     status: "blocked", foreground: PID, onState: undefined as (() => void) | undefined, keys: [] as string[],
     onScreen: undefined as (() => void) | undefined, screen: undefined as string | undefined, foregroundList: undefined as number[] | undefined, argv: undefined as string[] | undefined, others, bridge, session, root,
@@ -134,7 +145,6 @@ async function withBridgedPane(run: (pane: {
 }
 
 test("pi-ask's form is a card, one question per step, and its answers go to pi-ask by value", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     const scope = (await pane.read())!;
     expect(scope).toMatchObject({
@@ -174,7 +184,6 @@ test("pi-ask's form is a card, one question per step, and its answers go to pi-a
 });
 
 test("pi-ask forward steps reach unanswered questions without submitting or sending keys", async () => {
-  if (!posix) return;
   await withBridgedPane(async pane => {
     const first = (await pane.read())!;
     expect(first.steps?.map(step => step.can_navigate ?? false)).toEqual([false, true, true]);
@@ -190,7 +199,6 @@ test("pi-ask forward steps reach unanswered questions without submitting or send
 });
 
 test("pi-ask Next saves only explicit drafts and refuses conflicting or out-of-range moves", async () => {
-  if (!posix) return;
   await withBridgedPane(async pane => {
     const first = (await pane.read())!;
     for (const choice of [{ step_next: true, option_index: 0 }, { step_next: true, step_back: true }, { step_next: true, step_index: 1 }]) {
@@ -210,7 +218,6 @@ test("pi-ask Next saves only explicit drafts and refuses conflicting or out-of-r
 });
 
 test("an answer is refused when the card is stale, out of range, or pi-ask turns it down", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     const scope = (await pane.read())!;
     expect((await pane.answer(scope.id, { option_index: 2 })).status).toBe(400);
@@ -235,7 +242,6 @@ test("an answer is refused when the card is stale, out of range, or pi-ask turns
 });
 
 test("a card's answers never go to a form reopened for the same call", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     await pane.answer((await pane.read())!.id, { option_index: 0 });
     await pane.answer((await pane.read())!.id, { option_indices: [0] });
@@ -251,7 +257,6 @@ test("a card's answers never go to a form reopened for the same call", async () 
 });
 
 test("questions can be skipped, a typed answer survives Back, and an answered question is reachable again", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     expect((await pane.answer((await pane.read())!.id, { custom_text: "" })).status).toBe(200);
     const checks = (await pane.read())!;
@@ -272,7 +277,6 @@ test("questions can be skipped, a typed answer survives Back, and an answered qu
 });
 
 test("the card follows pi's live branch, which a /tree move changes without writing to the session", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     // Given the session file ending in the call's dismissal, but pi's leaf moved back before it
     // (a /tree move appends nothing): pi-ask has reopened the form, and the extension says the call is open
@@ -286,7 +290,6 @@ test("the card follows pi's live branch, which a /tree move changes without writ
 });
 
 test("a typed answer from the composer keeps the checks the card shows as saved", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     await pane.answer((await pane.read())!.id, { option_index: 0 });
     await pane.answer((await pane.read())!.id, { option_indices: [0, 1] });
@@ -298,7 +301,6 @@ test("a typed answer from the composer keeps the checks the card shows as saved"
 });
 
 test("a form pi-ask dropped without telling the extension does not hide the live one", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     const live = pane.bridge.state.flows[0]!;
     // an earlier form whose call is settled in the session: pi-ask disposed it without a completed event
@@ -309,7 +311,6 @@ test("a form pi-ask dropped without telling the extension does not hide the live
 });
 
 test("pi-ask's form with no extension is never a card of guessed keys, even while herdr reports it blocked", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     expect(pane.status).toBe("blocked");
     expect(await pane.read()).toBeNull();
@@ -317,7 +318,6 @@ test("pi-ask's form with no extension is never a card of guessed keys, even whil
 });
 
 test("an open pi-ask form that is no card is never a card of guessed keys", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     writeFileSync(pane.session, fixture.transcript.slice(0, 2).map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     pane.bridge.state.flows = [{ ...pane.bridge.state.flows[0]!, flowId: "flow:answer", toolCallId: undefined, source: "answer" }];
@@ -331,7 +331,6 @@ test("an open pi-ask form that is no card is never a card of guessed keys", asyn
 });
 
 test("an open pi-ask form in a session pi has not written yet is never a card of guessed keys", async () => {
-  if (!posix) return;
   // pi writes its session file only once an assistant message is in; a form from /answer needs no
   // tool call. herdr reports the session's path, which does not exist yet.
   await withBridgedPane(async (pane) => {
@@ -361,7 +360,6 @@ const noCall = (pane: { session: string; bridge: Bridge }) => {
 };
 
 test("not knowing whether a pi-ask form is open never makes room for keys", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.bridge.broken = true;
@@ -382,7 +380,6 @@ test("not knowing whether a pi-ask form is open never makes room for keys", asyn
 });
 
 test("a pi-ask form that opens during the read or before the keys gets none of them", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.screen = PI_SELECT;
@@ -403,7 +400,6 @@ test("a pi-ask form that opens during the read or before the keys gets none of t
 });
 
 test("pi's own dialogs keep their cards only where no pi-ask extension serves the pane's pi", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     pane.screen = PI_SELECT;
     const card = (await pane.read())!;
@@ -423,7 +419,6 @@ test("pi's own dialogs keep their cards only where no pi-ask extension serves th
 });
 
 test("a pi-ask form the same pi opens during the last check gets no key", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.screen = PI_SELECT;
@@ -437,7 +432,6 @@ test("a pi-ask form the same pi opens during the last check gets no key", async 
 });
 
 test("an open call on pi's live branch holds the keys even when pi-ask reported no form", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.bridge.state.flows = [];
@@ -458,7 +452,6 @@ test("an open call on pi's live branch holds the keys even when pi-ask reported 
 });
 
 test("a pi pane gets no generic card of guessed keys at all", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.bridge.state.flows = [];
@@ -470,7 +463,6 @@ test("a pi pane gets no generic card of guessed keys at all", async () => {
 });
 
 test("an OmO pane herdr labels pi keeps the generic card other agents get", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     // herdr names an OmO pane `pi` while OmO waits; its process tree says OmO
@@ -481,7 +473,6 @@ test("an OmO pane herdr labels pi keeps the generic card other agents get", asyn
 });
 
 test("a key never goes to a pi that came in front while the answer was on its way", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     noCall(pane);
     pane.screen = PI_SELECT;
@@ -497,7 +488,6 @@ test("a key never goes to a pi that came in front while the answer was on its wa
 });
 
 test("an answer never leaves for a pi the pane no longer has in front", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     pane.bridge.state.flows[0]!.questions = [pane.bridge.state.flows[0]!.questions[0]!];
     const card = (await pane.read())!;
@@ -510,7 +500,6 @@ test("an answer never leaves for a pi the pane no longer has in front", async ()
 });
 
 test("question ids that name object properties keep their answers", async () => {
-  if (!posix) return;
   await withBridgedPane(async (pane) => {
     const [scope, checks] = pane.bridge.state.flows[0]!.questions;
     pane.bridge.state.flows[0]!.questions = [{ ...scope!, id: "__proto__" }, { ...checks!, id: "constructor" }];
@@ -528,7 +517,6 @@ test("question ids that name object properties keep their answers", async () => 
 });
 
 test("no card without every fact the extension and the session agree on", async () => {
-  if (!posix) return;
   const unbridged = async (change: (pane: { bridge: Bridge; session: string; root: string }) => void, options?: { bridge?: boolean }) => {
     let prompt: InteractivePrompt | null = null;
     await withBridgedPane(async (pane) => {
@@ -547,8 +535,9 @@ test("no card without every fact the extension and the session agree on", async 
   })).toBeNull();
   expect(await unbridged((pane) => { pane.bridge.state.openCalls = []; })).toBeNull();
   expect(await unbridged((pane) => { pane.bridge.state.openCalls = null; })).toBeNull();
-  // a socket directory other users can enter: anyone who can write there could speak for pi
-  expect(await unbridged((pane) => { chmodSync(join(pane.root, "herdr-web-ui-ask"), 0o755); })).toBeNull();
+  // a socket directory other users can enter (POSIX), or a tampered endpoint file (Windows)
+  if (posix) expect(await unbridged((pane) => { chmodSync(join(pane.root, "herdr-web-ui-ask"), 0o755); })).toBeNull();
+  else expect(await unbridged((pane) => { writeFileSync(join(pane.root, "herdr-web-ui-ask", `${PID}.sock`), "not-json"); })).toBeNull();
   // a form with no tool call behind it (pi-ask's /answer and /ask:replay)
   expect(await unbridged((pane) => { pane.bridge.state.flows = [{ ...pane.bridge.state.flows[0]!, toolCallId: undefined }]; })).toBeNull();
 });

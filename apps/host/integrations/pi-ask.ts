@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -21,6 +21,7 @@ import {
   type PiBridgeModelError,
   type PiBridgeModelReply,
   type PiBridgeModelState,
+  type PiBridgeWindowsEndpoint,
 } from "../../../packages/protocol/pi-ask-bridge.ts";
 
 export interface PiEventBus {
@@ -144,6 +145,8 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
   let context: PiSessionContext | undefined;
   let repaint: (() => void) | undefined;
   let server: Server | null = null;
+  let expectedAuth: Buffer | null = null;
+  let publishedEndpoint: string | null = null;
 
   events.on(PI_ASK_EVENTS.started, (data) => {
     if (!isRecord(data) || data["version"] !== 1 || typeof data["flowId"] !== "string") return;
@@ -275,6 +278,14 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
 
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     try {
+      if (expectedAuth !== null) {
+        const rawAuth = request.headers.authorization;
+        const actualAuth = typeof rawAuth === "string" ? Buffer.from(rawAuth, "utf8") : null;
+        if (actualAuth === null || actualAuth.length !== expectedAuth.length || !timingSafeEqual(actualAuth, expectedAuth)) {
+          send(response, 401, { ok: false, error: "unauthorized" });
+          return;
+        }
+      }
       if (request.url === "/v1/state" && request.method === "GET") {
         send(response, 200, { version: PI_ASK_BRIDGE_VERSION, pid, sessionFile: sessionFile(), flows: [...flows.values()], openCalls: openCalls() } satisfies PiAskBridgeState);
         return;
@@ -329,17 +340,62 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
     }
   };
 
+  /** Removes a regular non-symlink endpoint file on Windows (when matching `onlyMatching`, if given); false when occupied by a non-file/link. */
+  const removeWindowsEndpoint = (onlyMatching: string | null): boolean => {
+    const stat = lstatSync(socketPath, { throwIfNoEntry: false });
+    if (stat === undefined) return true;
+    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+    if (onlyMatching !== null) {
+      try {
+        if (readFileSync(socketPath, "utf8") !== onlyMatching) return true;
+      } catch { return true; }
+    }
+    try { unlinkSync(socketPath); } catch {}
+    return true;
+  };
+
   const start = async (next: PiSessionContext): Promise<void> => {
     if (next?.hasUI !== true) return;
     context = next;
     repaint = undefined;
     holdRenderer(next);
-    if (server !== null || platform === "win32" || Buffer.byteLength(socketPath) > PI_ASK_SOCKET_PATH_MAX) return;
+    if (server !== null || (platform !== "win32" && Buffer.byteLength(socketPath) > PI_ASK_SOCKET_PATH_MAX)) return;
     const directory = dirname(socketPath);
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       const info = lstatSync(directory);
       if (!info.isDirectory() || info.isSymbolicLink()) return;
+      if (platform === "win32") {
+        if (!removeWindowsEndpoint(null)) return;
+        const token = randomBytes(32).toString("hex");
+        expectedAuth = Buffer.from(`Bearer ${token}`, "utf8");
+        const listening = createServer((request, response) => { void handle(request, response); });
+        await new Promise<void>((done, fail) => {
+          listening.once("error", fail);
+          listening.listen(0, "127.0.0.1", () => { listening.off("error", fail); done(); });
+        });
+        const address = listening.address();
+        if (typeof address !== "object" || address === null || typeof address.port !== "number") {
+          await new Promise<void>((done) => listening.close(() => done()));
+          expectedAuth = null;
+          return;
+        }
+        const record = `${JSON.stringify({ version: PI_ASK_BRIDGE_VERSION, pid, port: address.port, token } satisfies PiBridgeWindowsEndpoint)}\n`;
+        const temporary = `${socketPath}.${pid}.${randomUUID()}.tmp`;
+        try {
+          writeFileSync(temporary, record, { flag: "wx", mode: 0o600 });
+          renameSync(temporary, socketPath);
+        } catch (error) {
+          try { unlinkSync(temporary); } catch {}
+          await new Promise<void>((done) => listening.close(() => done()));
+          expectedAuth = null;
+          throw error;
+        }
+        publishedEndpoint = record;
+        listening.unref();
+        server = listening;
+        return;
+      }
       chmodSync(directory, 0o700);
       // only this pid's socket: a crashed earlier process with the same pid left it, nobody listens
       removeSocket();
@@ -349,22 +405,30 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         listening.listen(socketPath, () => { listening.off("error", fail); done(); });
       });
       chmodSync(socketPath, 0o600);
+      expectedAuth = null;
+      publishedEndpoint = null;
       listening.unref();
       server = listening;
     } catch {
+      expectedAuth = null;
+      publishedEndpoint = null;
       server = null;
     }
   };
 
   const stop = async (): Promise<void> => {
     const closing = server;
+    const record = publishedEndpoint;
     server = null;
+    expectedAuth = null;
+    publishedEndpoint = null;
     context = undefined;
     repaint = undefined;
     flows.clear();
     if (closing === null) return;
     await new Promise<void>((done) => closing.close(() => done()));
-    removeSocket();
+    if (platform === "win32") removeWindowsEndpoint(record);
+    else removeSocket();
   };
 
   return { start, stop };

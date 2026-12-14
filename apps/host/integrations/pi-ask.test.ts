@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { PI_ASK_EVENTS, type PiAskBridgeState, type PiBridgeCommands, type PiBridgeModelReply, type PiBridgeModelState } from "../../../packages/protocol/pi-ask-bridge.ts";
+import { join, resolve } from "node:path";
+import { PI_ASK_EVENTS, type PiAskBridgeState, type PiBridgeCommands, type PiBridgeModelReply, type PiBridgeModelState, type PiBridgeWindowsEndpoint } from "../../../packages/protocol/pi-ask-bridge.ts";
+import { fetchPiBridge, ownSocket } from "../agents/pi/pi.ts";
 import { createPiAskBridge, piAgentDir, type PiAskBridge, type PiEventBus, type PiModelHost } from "./pi-ask.ts";
 import fixture from "../fixtures/pi-ask-user-1.2.0-bridge.json";
 import { piModelControl } from "../pane-models/pi-model.ts";
@@ -39,21 +40,20 @@ const ui = (file = "/sessions/one.jsonl", branch: () => unknown = () => []) => (
 const started = { version: 1, flowId: "tool:call-1", toolCallId: "call-1", source: "tool", title: "Pick", questions: [{ id: "q", prompt: "Which?", options: [{ value: "a", label: "A" }] }], createdAt: 1 };
 
 async function state(path: string): Promise<PiAskBridgeState> {
-  return await (await fetch("http://localhost/v1/state", { unix: path })).json() as PiAskBridgeState;
+  return await (await fetchPiBridge(path, "/v1/state")).json() as PiAskBridgeState;
 }
 
 async function listed(path: string): Promise<PiBridgeCommands> {
-  return await (await fetch("http://localhost/v1/commands", { unix: path })).json() as PiBridgeCommands;
+  return await (await fetchPiBridge(path, "/v1/commands")).json() as PiBridgeCommands;
 }
 
 async function submit(path: string, body: unknown): Promise<{ status: number; body: unknown }> {
-  const response = await fetch("http://localhost/v1/submit", { unix: path, method: "POST", body: JSON.stringify(body) });
+  const response = await fetchPiBridge(path, "/v1/submit", { method: "POST", body: JSON.stringify(body) });
   return { status: response.status, body: await response.json() };
 }
 
 describe("pi-ask bridge extension", () => {
   it("serves the open forms on a socket only the user can open", async () => {
-    if (!posix) return;
     const events = bus();
     const path = socketPath();
     const bridge = createPiAskBridge({ events, socketPath: path, pid: 4242 });
@@ -61,8 +61,10 @@ describe("pi-ask bridge extension", () => {
 
     await bridge.start(ui());
 
-    expect(statSync(path).mode & 0o777).toBe(0o600);
-    expect(statSync(join(path, "..")).mode & 0o777).toBe(0o700);
+    if (posix) {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(join(path, "..")).mode & 0o777).toBe(0o700);
+    }
     expect(await state(path)).toEqual({ version: 1, pid: 4242, sessionFile: "/sessions/one.jsonl", flows: [], openCalls: [] });
     events.emit(PI_ASK_EVENTS.started, started);
     const { version: _version, ...flow } = started;
@@ -72,7 +74,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("relays an answer as pi-ask's submit event and returns its submit-result", async () => {
-    if (!posix) return;
     const events = bus();
     // pi-ask's runtime (remote-ask.ts): every submit is answered on submit-result with its requestId
     events.on(PI_ASK_EVENTS.submit, (data) => {
@@ -94,7 +95,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("passes pi-ask's refusal on and never submits to a form it was not told about", async () => {
-    if (!posix) return;
     const events = bus();
     events.on(PI_ASK_EVENTS.submit, (data) => {
       const { requestId, flowId } = data as { requestId: string; flowId: string };
@@ -113,7 +113,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("never hands an answer to a form reopened for the same call, or to another session", async () => {
-    if (!posix) return;
     const events = bus();
     const path = socketPath();
     let file = "/sessions/one.jsonl";
@@ -129,7 +128,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("forgets a form pi-ask says is gone, which it closed without a completed event", async () => {
-    if (!posix) return;
     const events = bus();
     // pi-ask's runtime after its component was disposed: the flow is no longer active
     events.on(PI_ASK_EVENTS.submit, (data) => {
@@ -147,7 +145,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("reports the ask_user calls open on pi's live branch, which a /tree move changes", async () => {
-    if (!posix) return;
     const path = socketPath();
     const entries = fixture.transcript.slice(1);
     let leaf = 2;
@@ -164,7 +161,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("says nothing of open calls when pi cannot tell its branch", async () => {
-    if (!posix) return;
     const path = socketPath();
     const bridge = createPiAskBridge({ events: bus(), socketPath: path, pid: 4242 });
     bridges.push(bridge);
@@ -173,7 +169,6 @@ describe("pi-ask bridge extension", () => {
   });
 
   it("answers timeout when pi-ask never confirms", async () => {
-    if (!posix) return;
     const events = bus();
     const path = socketPath();
     const bridge = createPiAskBridge({ events, socketPath: path, pid: 4242, submitTimeoutMs: 50 });
@@ -184,19 +179,12 @@ describe("pi-ask bridge extension", () => {
     expect(await submit(path, { flowId: "tool:call-1", createdAt: 1, sessionFile: "/sessions/one.jsonl", response: { kind: "cancel" } })).toEqual({ status: 504, body: { ok: false, error: "timeout", message: "pi-ask did not confirm the answer." } });
   });
 
-  it("serves nothing without a UI or on Windows, and removes its socket on shutdown", async () => {
-    if (!posix) return;
+  it("serves nothing without a UI, and removes its socket on shutdown", async () => {
     const headless = socketPath();
     const quiet = createPiAskBridge({ events: bus(), socketPath: headless, pid: 4242 });
     bridges.push(quiet);
     await quiet.start({ hasUI: false, sessionManager: { getSessionFile: () => "/x.jsonl" } });
     expect(existsSync(headless)).toBe(false);
-
-    const windows = socketPath();
-    const onWindows = createPiAskBridge({ events: bus(), socketPath: windows, pid: 4242, platform: "win32" });
-    bridges.push(onWindows);
-    await onWindows.start(ui());
-    expect(existsSync(windows)).toBe(false);
 
     const path = socketPath();
     const bridge = createPiAskBridge({ events: bus(), socketPath: path, pid: 4242 });
@@ -206,8 +194,44 @@ describe("pi-ask bridge extension", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it("serves authenticated loopback on Windows, allows long paths, rejects unauthenticated requests, and cleans up only its own endpoint", async () => {
+    const longRoot = mkdtempSync(join(tmpdir(), "pab-win-"));
+    roots.push(longRoot);
+    const windows = join(longRoot, "a".repeat(60), "b".repeat(60), "herdr-web-ui-ask", "4242.sock");
+    const onWindows = createPiAskBridge({ events: bus(), socketPath: windows, pid: 4242, platform: "win32" });
+    bridges.push(onWindows);
+    await onWindows.start(ui());
+
+    expect(existsSync(windows)).toBe(true);
+    expect(ownSocket(windows, "win32")).toBe(true);
+    const record = JSON.parse(readFileSync(windows, "utf8")) as PiBridgeWindowsEndpoint;
+    expect(record.version).toBe(1);
+    expect(record.pid).toBe(4242);
+    expect(record.port).toBeGreaterThan(0);
+    expect(record.token).toMatch(/^[0-9a-f]{64}$/);
+
+    // unauthenticated or wrong-token loopback callers are refused
+    const url = `http://127.0.0.1:${record.port}/v1/state`;
+    expect((await fetch(url)).status).toBe(401);
+    expect((await fetch(url, { headers: { authorization: `Bearer ${"0".repeat(64)}` } })).status).toBe(401);
+    const ok = await fetchPiBridge(windows, "/v1/state", {}, "win32");
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ version: 1, pid: 4242, sessionFile: "/sessions/one.jsonl", flows: [], openCalls: [] });
+
+    await onWindows.stop();
+    expect(existsSync(windows)).toBe(false);
+
+    // stopping does not delete an endpoint file replaced by a newer process
+    const kept = createPiAskBridge({ events: bus(), socketPath: windows, pid: 4242, platform: "win32" });
+    bridges.push(kept);
+    await kept.start(ui());
+    const replacement = `${JSON.stringify({ version: 1, pid: 4242, port: 12345, token: "f".repeat(64) })}\n`;
+    writeFileSync(windows, replacement);
+    await kept.stop();
+    expect(readFileSync(windows, "utf8")).toBe(replacement);
+  });
+
   it("lists the commands pi's extensions registered, from pi's own list, and none when pi cannot say (#1448)", async () => {
-    if (!posix) return;
     const path = socketPath();
     const info = (scope: string, origin: string) => ({ path: "/x/index.ts", source: "local", scope, origin });
     // pi.getCommands() (pi 1.3.0 core/agent-session.ts): extension commands, then prompt templates, then skills
@@ -287,14 +311,13 @@ describe("pi-ask bridge extension", () => {
       return { path, ...fake };
     }
 
-    const read = async (path: string) => await (await fetch("http://localhost/v2/model", { unix: path })).json() as PiBridgeModelState;
+    const read = async (path: string) => await (await fetchPiBridge(path, "/v2/model")).json() as PiBridgeModelState;
     async function change(path: string, body: unknown): Promise<{ status: number; body: PiBridgeModelReply }> {
-      const response = await fetch("http://localhost/v2/model", { unix: path, method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
+      const response = await fetchPiBridge(path, "/v2/model", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
       return { status: response.status, body: await response.json() as PiBridgeModelReply };
     }
 
     it("lists pi's scoped models in its order, each once, then its current one, with their levels", async () => {
-      if (!posix) return;
       const { path } = await serve([opus, sonnet, opus, local], mini);
 
       expect(await read(path)).toEqual({
@@ -312,13 +335,11 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("offers only the current model without a scope, and nothing before pi has one", async () => {
-      if (!posix) return;
       expect((await read((await serve([], sonnet)).path)).models.map((model) => model.id)).toEqual(["anthropic/claude-sonnet"]);
       expect(await read((await serve([], undefined)).path)).toMatchObject({ models: [], current: null });
     });
 
     it("switches to an offered model and answers with pi's state after it", async () => {
-      if (!posix) return;
       const { path, session } = await serve([sonnet, local], sonnet);
 
       const reply = await change(path, { pid: 4242, model: "ollama/org/qwen:7b" });
@@ -329,7 +350,6 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("sets a thinking level the current model supports", async () => {
-      if (!posix) return;
       const { path, session } = await serve([sonnet, mini], sonnet);
 
       const reply = await change(path, { pid: 4242, effort: "high" });
@@ -339,7 +359,6 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("repaints pi's screen after each change it applied, as pi does not for an extension's, and not after a refusal", async () => {
-      if (!posix) return;
       const { path, session, widgets } = await serve([sonnet, mini], sonnet, new Set(["anthropic"]));
       // the widget that hands the bridge pi's TUI draws nothing, below the editor where no spacer is added for it
       expect([...widgets.values()]).toEqual([{ lines: [], placement: "belowEditor" }]);
@@ -355,7 +374,6 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("refuses what pi does not offer, know, log into or support, and changes nothing", async () => {
-      if (!posix) return;
       const { path, session } = await serve([sonnet, mini, { provider: "gone", id: "old", name: "Old" }], mini, new Set(["openai"]));
 
       expect((await change(path, { pid: 4242, model: "anthropic/claude-opus" })).body).toMatchObject({ ok: false, error: "not_offered" });
@@ -367,7 +385,6 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("refuses a malformed request or one meant for another pi process", async () => {
-      if (!posix) return;
       const { path, session } = await serve([sonnet], sonnet);
 
       for (const body of ["{", null, {}, { model: "anthropic/claude-sonnet" }, { pid: 4242 }, { pid: 4242, model: "anthropic/claude-sonnet", effort: "high" }, { pid: 4242, effort: 3 }]) {
@@ -378,7 +395,6 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("answers the composer's model API through Ovis's pi driver, from pi's state after each change", async () => {
-      if (!posix) return;
       const { path, session } = await serve([sonnet, mini], sonnet, new Set(["anthropic"]));
       const control = piModelControl("pane-4242", async () => ({ pid: 4242, socket: path, still: async () => true }));
       const api = async (body?: unknown) => {
@@ -403,12 +419,11 @@ describe("pi-ask bridge extension", () => {
     });
 
     it("serves no model route without pi's model calls, and keeps the v1 replies as they were", async () => {
-      if (!posix) return;
       const path = socketPath();
       const bridge = createPiAskBridge({ events: bus(), socketPath: path, pid: 4242 });
       bridges.push(bridge);
       await bridge.start(ui());
-      expect((await fetch("http://localhost/v2/model", { unix: path })).status).toBe(404);
+      expect((await fetchPiBridge(path, "/v2/model")).status).toBe(404);
 
       const served = await serve([sonnet], sonnet);
       expect(await state(served.path)).toEqual({ version: 1, pid: 4242, sessionFile: "/sessions/one.jsonl", flows: [], openCalls: [] });
@@ -419,7 +434,7 @@ describe("pi-ask bridge extension", () => {
   it("finds the agent directory as pi does", () => {
     expect(piAgentDir({}, "/home/me")).toBe(join("/home/me", ".pi", "agent"));
     expect(piAgentDir({ PI_CODING_AGENT_DIR: "~/alt" }, "/home/me")).toBe(join("/home/me", "alt"));
-    expect(piAgentDir({ PI_CODING_AGENT_DIR: "/opt/pi" }, "/home/me")).toBe(join("/opt/pi"));
+    expect(piAgentDir({ PI_CODING_AGENT_DIR: "/opt/pi" }, "/home/me")).toBe(resolve("/opt/pi"));
     if (posix) expect(piAgentDir({ PI_CODING_AGENT_DIR: "file:///tmp/pi%20profile" }, "/home/me")).toBe("/tmp/pi profile");
   });
 });

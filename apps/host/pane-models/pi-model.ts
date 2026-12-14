@@ -6,7 +6,7 @@
  */
 import { PI_BRIDGE_MODEL_VERSION, type PiBridgeModelChange, type PiBridgeModelError, type PiBridgeModelState } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { PaneModelState } from "../../../packages/protocol/pane-model.ts";
-import type { PiForegroundBridge } from "../agents/pi/pi.ts";
+import { fetchPiBridge, type PiForegroundBridge } from "../agents/pi/pi.ts";
 import { ModelChangeFailed, type ModelChange, type ModelControl } from "./model-control.ts";
 
 const READ_MS = 1_000;
@@ -31,7 +31,7 @@ const REFUSALS: Record<PiBridgeModelError, string> = {
 /** The JSON the socket answered; "late" when it gave none in time, null when it could not be asked or its answer was too long or not JSON. */
 async function ask(socket: string, ms: number, init: RequestInit = {}): Promise<{ status: number; body: unknown } | "late" | null> {
   try {
-    const response = await fetch("http://localhost/v2/model", { ...init, unix: socket, signal: AbortSignal.timeout(ms) });
+    const response = await fetchPiBridge(socket, "/v2/model", { ...init, signal: AbortSignal.timeout(ms) });
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
