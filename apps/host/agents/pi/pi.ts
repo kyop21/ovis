@@ -10,7 +10,8 @@ import { registerCatalogSource } from "../common/catalog-sources.ts";
 import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
 import { recentProcessTable, runsAgent } from "../common/agent-processes.ts";
 import { processEnviron } from "../../platform/process-env.ts";
-import { descendantProcesses, freshWindowsProcessTableEntry, tryWindowsProcessTable, type ProcessRow } from "../../platform/windows-processes.ts";
+import { descendantProcesses, freshWindowsProcessTableEntry, tryWindowsProcessTable, windowsArgv, type ProcessRow } from "../../platform/windows-processes.ts";
+import { readWindowsOwnerOnlyFile } from "../../platform/windows-private-acl.ts";
 import { otherHostsShare } from "../../platform/windows-share.ts";
 import { piAgentDir } from "./pi-models.ts";
 import { authorizedTranscript, unwrittenSession } from "../common/transcript-store.ts";
@@ -44,6 +45,7 @@ type PiProcess = { pid?: number; name?: string; argv?: readonly string[] | null;
 type PiProcessInfoLike = { shell_pid?: number | null; foreground_processes?: readonly PiProcess[] };
 type PiTranscriptOptions = {
   agent?: Awaited<ReturnType<typeof agentGet>> | null;
+  processInfo?: PiProcessInfoLike | null;
   processes?: readonly PiProcess[];
   shellPid?: number | null;
   environOf?: (pid: number) => readonly string[] | null;
@@ -114,6 +116,10 @@ function parseWindowsBridgeEndpoint(text: string): PiBridgeWindowsEndpoint | nul
 
 function readWindowsBridgeEndpoint(socket: string, checkShare: boolean): PiBridgeWindowsEndpoint | null {
   if (checkShare && otherHostsShare(socket, [userHome(), piAgentDir()])) return null;
+  if (process.platform === "win32") {
+    const bytes = readWindowsOwnerOnlyFile(socket, WINDOWS_ENDPOINT_MAX_BYTES);
+    return bytes === null ? null : parseWindowsBridgeEndpoint(bytes.toString("utf8"));
+  }
   let fd: number | undefined;
   try {
     const dir = lstatSync(dirname(socket));
@@ -143,6 +149,10 @@ function readWindowsBridgeEndpoint(socket: string, checkShare: boolean): PiBridg
 
 async function readWindowsBridgeEndpointAsync(socket: string, checkShare: boolean): Promise<PiBridgeWindowsEndpoint | null> {
   if (checkShare && otherHostsShare(socket, [userHome(), piAgentDir()])) return null;
+  if (process.platform === "win32") {
+    const bytes = readWindowsOwnerOnlyFile(socket, WINDOWS_ENDPOINT_MAX_BYTES);
+    return bytes === null ? null : parseWindowsBridgeEndpoint(bytes.toString("utf8"));
+  }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     const [dir, before] = await Promise.all([lstat(dirname(socket)), lstat(socket)]);
@@ -173,7 +183,8 @@ async function readWindowsBridgeEndpointAsync(socket: string, checkShare: boolea
  * Only a socket this user owns, in a directory only this user can enter, speaks for a pi: a
  * PI_CODING_AGENT_DIR another user can write to must not let them show a card, read its answer
  * or name a session. On Windows, `<pid>.sock` is a regular file holding `{ version, pid, port, token }`
- * in a non-symlink directory, never on a foreign network share.
+ * whose directory and file are both non-reparse entries owned by this user, SYSTEM, or Administrators
+ * with no allow ACE for any other principal, and never on a foreign network share.
  */
 export function ownSocket(socket: string, platform: NodeJS.Platform = process.platform): boolean {
   if (platform === "win32") return readWindowsBridgeEndpoint(socket, process.platform === "win32") !== null;
@@ -259,17 +270,24 @@ export interface PiForegroundBridge {
 }
 
 function nearestPiProcesses<T extends { pid: number }>(rows: readonly ProcessRow[], matches: T[]): T[] {
-  const first = matches[0];
-  if (first === undefined) return [];
-  const below = new Set(descendantProcesses(rows, first.pid).map((entry) => entry.pid));
-  return matches.filter((entry) => entry === first || !below.has(entry.pid));
+  if (matches.length <= 1) return matches;
+  const below = new Set<number>();
+  for (const entry of matches) {
+    for (const child of descendantProcesses(rows, entry.pid)) below.add(child.pid);
+  }
+  return matches.filter((entry) => !below.has(entry.pid));
+}
+
+function windowsRowArgv(row: ProcessRow): string[] {
+  const argv = windowsArgv(row.commandLine ?? "");
+  return row.path ? [row.path, ...argv.slice(1)] : argv;
 }
 
 /**
  * On Windows, herdr and herdr-core can name the shell, `cmd.exe /c pi.cmd`, or `herdr-core.exe __resume`
- * in `foreground_processes` while the `node.exe` running pi sits below it in the process table. Returns
- * the nearest pi process(es) below the pane's foreground/shell roots, or null when the process table
- * cannot be read.
+ * in `foreground_processes` (or omit argv on a direct-launched pi) while the `node.exe` running pi sits
+ * at or below those roots in the process table. Returns the nearest pi process(es) at or below the pane's
+ * foreground/shell roots, or null when the process table cannot be read.
  */
 export async function windowsPanePiProcesses(
   info: PiProcessInfoLike | null | undefined,
@@ -287,14 +305,22 @@ export async function windowsPanePiProcesses(
   if (roots.size === 0) return [];
   const rows = await table();
   if (!rows || rows.length === 0) return null;
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
   const seen = new Set<number>();
   const candidates: VerifiedPiProcess[] = [];
+  const consider = (pid: number, argv: readonly string[]) => {
+    if (!seen.has(pid) && Number.isSafeInteger(pid) && pid > 1 && isPiProcess(argv)) {
+      seen.add(pid);
+      candidates.push({ pid, argv: [...argv] });
+    }
+  };
+  for (const rootPid of roots) {
+    const row = byPid.get(rootPid);
+    if (row) consider(rootPid, windowsRowArgv(row));
+  }
   for (const rootPid of roots) {
     for (const entry of descendantProcesses(rows, rootPid)) {
-      if (!seen.has(entry.pid) && Number.isSafeInteger(entry.pid) && entry.pid > 1 && isPiProcess(entry.argv)) {
-        seen.add(entry.pid);
-        candidates.push({ pid: entry.pid, argv: entry.argv });
-      }
+      consider(entry.pid, entry.argv);
     }
   }
   return nearestPiProcesses(rows, candidates);
@@ -340,6 +366,17 @@ export async function piPaneForegroundPids(paneId: string, fresh = false): Promi
   return (await panePidsAndPis(info, {}, fresh, false)).pids;
 }
 
+async function initialProcessInfo(
+  paneId: string,
+  options: Omit<PiTranscriptOptions, "agent">,
+): Promise<{ info: PiProcessInfoLike | null | undefined; syntheticList: boolean }> {
+  if (options.processInfo !== undefined) return { info: options.processInfo, syntheticList: false };
+  if (options.processes !== undefined) {
+    return { info: { shell_pid: options.shellPid ?? null, foreground_processes: [...options.processes] }, syntheticList: true };
+  }
+  return { info: await paneProcessInfo(paneId).catch(() => undefined), syntheticList: false };
+}
+
 /**
  * The pane's one foreground pi process with its extension socket, or null: no pi, more than one, or
  * no socket of the user's own. Whatever it answers speaks for the pane only while `still()` holds.
@@ -349,10 +386,8 @@ export async function piForegroundBridge(
   signal?: AbortSignal,
   options: Omit<PiTranscriptOptions, "agent"> = {},
 ): Promise<PiForegroundBridge | null> {
-  const info = options.processes === undefined
-    ? await paneProcessInfo(paneId).catch(() => null)
-    : { shell_pid: options.shellPid ?? null, foreground_processes: [...options.processes] };
-  const { pis } = await panePidsAndPis(info, options, false, options.processes !== undefined);
+  const { info, syntheticList } = await initialProcessInfo(paneId, options);
+  const { pis } = await panePidsAndPis(info, options, false, syntheticList);
   if (pis === null || pis.length !== 1 || signal?.aborted) return null;
   const pi = pis[0]!;
   const socket = await extensionSocket(pi, (options.environOf ?? processEnviron)(pi.pid), options.home ?? userHome(), options.platform ?? process.platform);
@@ -439,13 +474,11 @@ export async function piPaneAgentDirs(
   paneId: string,
   options: Omit<PiTranscriptOptions, "agent"> = {},
 ): Promise<{ pids: number[] | null; agentDirs: string[] }> {
-  const info = options.processes === undefined
-    ? await paneProcessInfo(paneId).catch(() => null)
-    : { shell_pid: options.shellPid ?? null, foreground_processes: [...options.processes] };
+  const { info, syntheticList } = await initialProcessInfo(paneId, options);
   const home = options.home ?? userHome();
   const environOf = options.environOf ?? processEnviron;
   const agentDirs = new Set<string>([piAgentDir()]);
-  const { pids, pis } = await panePidsAndPis(info, options, false, options.processes !== undefined);
+  const { pids, pis } = await panePidsAndPis(info, options, false, syntheticList);
   if (pids === null) return { pids: null, agentDirs: [...agentDirs] };
   for (const entry of pis ?? []) {
     // whatever its session store (a --session-dir the bridge cannot follow), the agent directory is pi's own
@@ -481,14 +514,12 @@ export async function piTranscriptPath(
   const absent = session === undefined || session === null;
   if (!absent && (session.agent !== "pi" || session.source !== "herdr:pi" || session.kind !== "path" || typeof session.value !== "string")) return null;
 
-  const info = options.processes === undefined
-    ? await paneProcessInfo(paneId).catch(() => undefined)
-    : { shell_pid: options.shellPid ?? null, foreground_processes: [...options.processes] };
+  const { info, syntheticList } = await initialProcessInfo(paneId, options);
   const home = options.home ?? userHome();
   const environOf = options.environOf ?? processEnviron;
   const resolved = info === undefined
     ? { pids: null, pis: [] as VerifiedPiProcess[] }
-    : await panePidsAndPis(info, options, false, options.processes !== undefined);
+    : await panePidsAndPis(info, options, false, syntheticList);
   if (absent && resolved.pis === null) return null;
   const piProcesses: VerifiedPiProcess[] = resolved.pis ?? [];
   let reported: string | null = absent ? null : session.value;
@@ -502,7 +533,7 @@ export async function piTranscriptPath(
         ? await options.processesAfter().then((list) => list === null ? null : { shell_pid: options.shellPid ?? null, foreground_processes: list })
         : await paneProcessInfo(paneId).catch(() => null);
       const after = await panePidsAndPis(afterInfo, options, true, options.processesAfter !== undefined);
-      if (!after.pis?.some((entry) => entry.pid === pi.pid)) reported = null;
+      if (after.pis?.length !== 1 || after.pis[0]!.pid !== pi.pid) reported = null;
       else if (options.confirmExtensionSession && await extensionSessionFile(pi, environOf(pi.pid), home, platform) !== reported) reported = null;
     }
   }

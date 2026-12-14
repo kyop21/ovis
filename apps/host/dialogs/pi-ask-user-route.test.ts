@@ -3,10 +3,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PiAskBridgeState, PiAskSubmitReply, PiAskSubmitRequest } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
 import { socketAddress } from "../herdr/legacy/socket.ts";
+import { lockWindowsOwnerOnlyAcl } from "../platform/windows-private-acl.ts";
 import { promptWaitEnded } from "../panes/prompt-askings.ts";
 import { handlePromptRequest } from "../panes/prompt.ts";
 import fixture from "../fixtures/pi-ask-user-1.2.0-bridge.json";
@@ -52,6 +53,7 @@ async function withBridgedPane(run: (pane: {
   const bridge: Bridge = { state: { ...structuredClone(fixture.state), pid: PID, sessionFile: session } as PiAskBridgeState, reply: fixture.accepted.reply as PiAskSubmitReply, submits: [] };
   const serveBridge = (socketPath: string, pid: number, fetchHandler: (request: Request) => Response | Promise<Response>) => {
     if (posix) return Bun.serve({ unix: socketPath, fetch: fetchHandler });
+    lockWindowsOwnerOnlyAcl(dirname(socketPath), "directory");
     const token = randomBytes(32).toString("hex");
     const server = Bun.serve({
       hostname: "127.0.0.1",

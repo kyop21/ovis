@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -194,9 +195,14 @@ describe("pi-ask bridge extension", () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it("serves authenticated loopback on Windows, allows long paths, rejects unauthenticated requests, and cleans up only its own endpoint", async () => {
+  it("serves authenticated loopback on Windows, allows long paths, enforces private ACLs, rejects unauthenticated requests, and cleans up only its own endpoint", async () => {
     const longRoot = mkdtempSync(join(tmpdir(), "pab-win-"));
     roots.push(longRoot);
+    const icacls = join(process.env["SystemRoot"] || process.env["windir"] || "C:\\Windows", "System32", "icacls.exe");
+    if (!posix) {
+      // widen the parent folder first: the bridge must strip inherited Everyone access on herdr-web-ui-ask
+      expect(spawnSync(icacls, [longRoot, "/grant", "*S-1-1-0:(OI)(CI)(RX)"], { windowsHide: true, stdio: "ignore" }).status).toBe(0);
+    }
     const windows = join(longRoot, "a".repeat(60), "b".repeat(60), "herdr-web-ui-ask", "4242.sock");
     const onWindows = createPiAskBridge({ events: bus(), socketPath: windows, pid: 4242, platform: "win32" });
     bridges.push(onWindows);
@@ -217,6 +223,13 @@ describe("pi-ask bridge extension", () => {
     const ok = await fetchPiBridge(windows, "/v1/state", {}, "win32");
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ version: 1, pid: 4242, sessionFile: "/sessions/one.jsonl", flows: [], openCalls: [] });
+
+    if (!posix) {
+      // widening the endpoint file ACL to Everyone makes the host reject it fail-closed
+      expect(spawnSync(icacls, [windows, "/grant", "*S-1-1-0:(R)"], { windowsHide: true, stdio: "ignore" }).status).toBe(0);
+      expect(ownSocket(windows, "win32")).toBe(false);
+      await expect(fetchPiBridge(windows, "/v1/state", {}, "win32")).rejects.toThrow("Untrusted or invalid pi bridge endpoint");
+    }
 
     await onWindows.stop();
     expect(existsSync(windows)).toBe(false);

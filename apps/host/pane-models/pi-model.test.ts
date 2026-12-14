@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PiBridgeModelState } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { PiForegroundBridge } from "../agents/pi/pi.ts";
+import { lockWindowsOwnerOnlyAcl } from "../platform/windows-private-acl.ts";
 import { ModelChangeFailed } from "./model-control.ts";
 import { piModelControl } from "./pi-model.ts";
 
@@ -38,6 +39,7 @@ function bridge(answer: (request: Request, body: unknown) => Response | Promise<
     return new URL(request.url).pathname === "/v2/model" ? await answer(request, body) : Response.json({ ok: false, error: "not_found" }, { status: 404 });
   };
   if (process.platform === "win32") {
+    lockWindowsOwnerOnlyAcl(root, "directory");
     const token = randomBytes(32).toString("hex");
     const server = Bun.serve({
       hostname: "127.0.0.1",

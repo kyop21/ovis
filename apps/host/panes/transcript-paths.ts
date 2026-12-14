@@ -647,7 +647,7 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
       return { source: "gjc-transcript", path: found.path, gjcFile: found.identity };
     }
     if (agent === "pi") {
-      const found = await piTranscriptPath(paneId, undefined, known === undefined ? {} : { processes: known?.foreground_processes ?? [] });
+      const found = await piTranscriptPath(paneId, undefined, known === undefined ? {} : { processInfo: known });
       if (found === null) throw new ConversationUnavailable("no_session_path");
       if ("unwritten" in found) throw new ConversationNotStarted(found.unwritten.id, "pi-transcript", found.unwritten.path);
       return { source: "pi-transcript", path: found.path, piAgentDir: found.agentDir, piFile: found.identity };

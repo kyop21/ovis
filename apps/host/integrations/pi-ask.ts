@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -133,6 +134,39 @@ function readBody(request: IncomingMessage): Promise<string | null> {
     request.on("end", () => done(Buffer.concat(chunks).toString("utf8")));
     request.on("error", () => done(null));
   });
+}
+
+let cachedWindowsUserSid: string | null | undefined;
+
+function windowsSystem32(): string {
+  return join(process.env["SystemRoot"] || process.env["windir"] || "C:\\Windows", "System32");
+}
+
+function windowsCurrentUserSid(): string | null {
+  if (cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  if (process.platform !== "win32") return cachedWindowsUserSid = null;
+  const result = spawnSync(join(windowsSystem32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+    windowsHide: true,
+    timeout: 5_000,
+    encoding: "utf8",
+  });
+  if (result.status !== 0 || typeof result.stdout !== "string") return cachedWindowsUserSid = null;
+  const match = /"(S-1-[0-9-]+)"\s*$/m.exec(result.stdout);
+  return cachedWindowsUserSid = match ? match[1]! : null;
+}
+
+/** Strips inherited ACEs and grants FullControl only to the current user, SYSTEM, and Administrators. */
+function lockWindowsPrivateAcl(targetPath: string, as: "directory" | "file"): boolean {
+  if (process.platform !== "win32") return true;
+  const userSid = windowsCurrentUserSid();
+  if (userSid === null) return false;
+  const perm = as === "directory" ? "(OI)(CI)F" : "F";
+  const result = spawnSync(
+    join(windowsSystem32(), "icacls.exe"),
+    [targetPath, "/inheritance:r", "/grant:r", `*${userSid}:${perm}`, `*S-1-5-18:${perm}`, `*S-1-5-32-544:${perm}`],
+    { windowsHide: true, timeout: 5_000, stdio: "ignore" },
+  );
+  return result.status === 0;
 }
 
 /** Nothing here reads or types into the terminal; a pi without a UI serves nothing. */
@@ -366,6 +400,7 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
       const info = lstatSync(directory);
       if (!info.isDirectory() || info.isSymbolicLink()) return;
       if (platform === "win32") {
+        if (!lockWindowsPrivateAcl(directory, "directory")) return;
         if (!removeWindowsEndpoint(null)) return;
         const token = randomBytes(32).toString("hex");
         expectedAuth = Buffer.from(`Bearer ${token}`, "utf8");
@@ -384,6 +419,7 @@ export function createPiAskBridge(options: PiAskBridgeOptions): PiAskBridge {
         const temporary = `${socketPath}.${pid}.${randomUUID()}.tmp`;
         try {
           writeFileSync(temporary, record, { flag: "wx", mode: 0o600 });
+          if (!lockWindowsPrivateAcl(temporary, "file")) throw new Error("Could not lock Windows endpoint ACL");
           renameSync(temporary, socketPath);
         } catch (error) {
           try { unlinkSync(temporary); } catch {}

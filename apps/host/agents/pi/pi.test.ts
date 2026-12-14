@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { defaultPiSessionDir, fetchPiBridge, ownSocket, piExtensionCommands, piForegroundBridge, piPaneAgentDirs, piTranscriptInStore, piTranscriptPath, piUnwrittenHeaderId, unwrittenSession } from "./pi.ts";
+import { lockWindowsOwnerOnlyAcl } from "../../platform/windows-private-acl.ts";
 import type { ProcessRow } from "../../platform/windows-processes.ts";
 import { piAgentDir } from "./pi-models.ts";
 import { piTranscriptImage } from "../../panes/transcript-images.ts";
@@ -690,6 +691,7 @@ function serveTestPiBridge(
   platform: NodeJS.Platform = process.platform,
 ) {
   if (platform !== "win32") return Bun.serve({ unix: socketPath, fetch: fetchHandler });
+  if (process.platform === "win32") lockWindowsOwnerOnlyAcl(dirname(socketPath), "directory");
   const token = randomBytes(32).toString("hex");
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -968,6 +970,47 @@ it("resolves a Windows pi descendant below herdr-core __resume / cmd.exe wrapper
     expect(await piTranscriptPath("win-pane", undefined, options)).toBeNull();
     expect(await piForegroundBridge("win-pane", undefined, options)).toBeNull();
     expect((await piPaneAgentDirs("win-pane", options)).pids).toBeNull();
+
+    // production processInfo snapshots keep shell_pid and Windows descendant discovery enabled
+    rows = baseRows;
+    const snapshotOptions = {
+      agent,
+      processInfo: { shell_pid: 21832, foreground_processes: processes },
+      processesAfter: async () => processes,
+      shellPid: 21832,
+      environOf: () => [`PI_CODING_AGENT_DIR=${profile}`],
+      home: root,
+      platform: "win32" as const,
+      processTable: async () => rows,
+    };
+    expect(await piTranscriptPath("win-pane", undefined, snapshotOptions)).toEqual({ path: written, agentDir: profile, identity: expect.any(String) });
+
+    // direct-launched pi as pane root (argv omitted) is selected over its nested subagent pi
+    const directRows: ProcessRow[] = [
+      { pid: piPid, parent: 1000, path: "C:\\Users\\u\\fnm\\node.exe", commandLine: "\"C:\\Users\\u\\fnm\\node.exe\" \"C:\\Users\\u\\fnm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js\"", started: 130 },
+      { pid: 25999, parent: piPid, path: "C:\\Users\\u\\fnm\\node.exe", commandLine: "\"C:\\Users\\u\\fnm\\node.exe\" \"C:\\Users\\u\\fnm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js\" --mode json", started: 140 },
+    ];
+    expect(await piTranscriptPath("win-direct-pane", undefined, {
+      ...snapshotOptions,
+      processInfo: { shell_pid: piPid, foreground_processes: [{ pid: piPid, argv: null }] },
+      shellPid: piPid,
+      processesAfter: async () => [{ pid: piPid, argv: null }],
+      processTable: async () => directRows,
+    })).toEqual({ path: written, agentDir: profile, identity: expect.any(String) });
+
+    // a sibling pi appearing during revalidation makes piTranscriptPath fail closed
+    let tableReads = 0;
+    const siblingRow: ProcessRow = {
+      pid: 26000,
+      parent: 21832,
+      path: "C:\\Users\\u\\fnm\\node.exe",
+      commandLine: "\"C:\\Users\\u\\fnm\\node.exe\" \"C:\\Users\\u\\fnm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js\"",
+      started: 150,
+    };
+    expect(await piTranscriptPath("win-pane", undefined, {
+      ...snapshotOptions,
+      processTable: async (fresh) => (++tableReads === 1 && !fresh ? baseRows : [...baseRows, siblingRow]),
+    })).toBeNull();
   } finally {
     await server.stop(true);
     rmSync(profile, { recursive: true, force: true });
